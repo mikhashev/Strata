@@ -6828,6 +6828,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 std::fprintf(stderr, "route override: %zu records\n", mp.size());
                                 return mp;
                             }();
+                            // STRATA_DBG_FEAT_F32=1 (opt-in): the weights are written as raw f32 instead of bf16, so a dump
+                            // fed back through STRATA_DBG_ROUTE_OVERRIDE reproduces the routing exactly; bit 1 of the
+                            // record's 4th header word says so (bit 0 stays "hidden state follows").
+                            static const bool feat_f32 = [] { const char* e = std::getenv("STRATA_DBG_FEAT_F32"); return e != nullptr && std::atoi(e) != 0; }();
+                            // Override accounting: every applied record and every key match with the wrong token count
+                            // is reported on stderr, so a run says how many records it actually used.
+                            static int64_t ovr_hits = 0, ovr_mismatch = 0;
                             const int32_t pos = (int32_t) posl[l & 63];
                             posl[l & 63] += T;
                             cudaStreamSynchronize((cudaStream_t) m.cs);
@@ -6837,11 +6844,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost);
                                 std::vector<uint16_t> ids16(hid.size()), w16(hw.size());
                                 for (size_t i = 0; i < hid.size(); ++i) { ids16[i] = (uint16_t) hid[i]; const uint32_t b = *(const uint32_t*) &hw[i]; w16[i] = (b & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((b >> 16) | 64u) : (uint16_t) ((b + 0x8000u) >> 16); }
-                                const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, featl[(size_t) (l & 63)] ? 1 : 0};
+                                const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, (featl[(size_t) (l & 63)] ? 1 : 0) | (feat_f32 ? 2 : 0)};
                                 std::fwrite(hd, 4, 4, ff);
                                 std::fwrite(ids16.data(), 2, ids16.size(), ff);
-                                std::fwrite(w16.data(), 2, w16.size(), ff);   // bf16 weights
-                                if (hd[3]) {
+                                if (feat_f32) std::fwrite(hw.data(), 4, hw.size(), ff);   // f32 weights
+                                else std::fwrite(w16.data(), 2, w16.size(), ff);          // bf16 weights
+                                if (hd[3] & 1) {
                                     std::vector<uint16_t> hx((size_t) T * N);
                                     cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost);
                                     std::fwrite(hx.data(), 2, hx.size(), ff);
@@ -6851,6 +6859,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
                                 cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
                                 cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+                                ++ovr_hits;
+                                std::fprintf(stderr, "route override: applied layer %d pos %d T %lld (applied %lld, size mismatches %lld)\n",
+                                             (int) l, (int) pos, (long long) T, (long long) ovr_hits, (long long) ovr_mismatch);
+                            } else if (it != ovr.end()) {
+                                ++ovr_mismatch;
+                                std::fprintf(stderr, "route override: SIZE MISMATCH layer %d pos %d: record has %lld tokens, chunk has %lld (applied %lld, size mismatches %lld)\n",
+                                             (int) l, (int) pos, (long long) (it->second.ids.size() / K), (long long) T, (long long) ovr_hits, (long long) ovr_mismatch);
                             }
                         }
                     }
