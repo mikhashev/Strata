@@ -6800,7 +6800,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     {
                         static const char* feat_path = std::getenv("STRATA_DBG_FEAT");
                         static const char* ovr_path = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
-                        if (feat_path != nullptr || ovr_path != nullptr) {
+                        static const char* mask_path = std::getenv("STRATA_DBG_EXPERT_MASK");
+                        if (feat_path != nullptr || ovr_path != nullptr || mask_path != nullptr) {
                             static std::FILE* ff = feat_path ? std::fopen(feat_path, "wb") : nullptr;
                             static std::vector<bool> featl = [] {
                                 std::vector<bool> r(64, false);
@@ -6853,6 +6854,105 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     std::vector<uint16_t> hx((size_t) T * N);
                                     cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost);
                                     std::fwrite(hx.data(), 2, hx.size(), ff);
+                                }
+                            }
+                            // STRATA_DBG_EXPERT_MASK=<file> switches experts off and lets the router choose again (n_layers x 256 bytes:
+                            // 0 = ordinary, 1 = target, 2 = neither banned nor taken as a replacement). STRATA_DBG_EXPERT_MASK_MODE:
+                            //   ban    every target is off;
+                            //   match  in a token whose own top-8 holds targets, they stay, and the value-0 slots whose summed weight is
+                            //          nearest to theirs are off; targets and value-2 experts outside that top-8 cannot come in.
+                            // A token that loses nothing keeps its routing bit for bit. The FEAT dump above is the choice before the mask;
+                            // STRATA_DBG_FEAT_AFTER=<file> gets the choice after it (same records, f32 weights). Anything unexpected is an error.
+                            if (mask_path != nullptr) {
+                                struct Mask { std::vector<uint8_t> v; bool match = false; std::string bad; std::FILE* after = nullptr; };
+                                static const Mask mask = [] {
+                                    Mask k;
+                                    const char* mode = std::getenv("STRATA_DBG_EXPERT_MASK_MODE");
+                                    const std::string md = mode ? mode : "";
+                                    if (md != "ban" && md != "match") { k.bad = "STRATA_DBG_EXPERT_MASK_MODE must be ban or match"; return k; }
+                                    k.match = md == "match";
+                                    std::FILE* f = std::fopen(std::getenv("STRATA_DBG_EXPERT_MASK"), "rb");
+                                    if (f == nullptr) { k.bad = "the file cannot be read"; return k; }
+                                    k.v.resize(64 * 256 + 1);
+                                    k.v.resize(std::fread(k.v.data(), 1, k.v.size(), f));
+                                    std::fclose(f);
+                                    for (uint8_t x : k.v) if (x > (k.match ? 2 : 1)) { k.bad = "a value this mode does not know"; return k; }
+                                    if (const char* a = std::getenv("STRATA_DBG_FEAT_AFTER")) {
+                                        k.after = std::fopen(a, "wb");
+                                        if (k.after == nullptr) { k.bad = "STRATA_DBG_FEAT_AFTER cannot be written"; return k; }
+                                    }
+                                    std::fprintf(stderr, "expert mask: %zu bytes, mode %s\n", k.v.size(), md.c_str());
+                                    return k;
+                                }();
+                                constexpr int64_t NE = 256;
+                                std::string bad = mask.bad;
+                                if (bad.empty() && ovr_path != nullptr) bad = "not together with STRATA_DBG_ROUTE_OVERRIDE";
+                                if (bad.empty() && (m.g->n_expert != NE || K != 8 || (int64_t) mask.v.size() != m.g->n_layers * NE)) bad = "needs n_layers x 256 bytes and 8 experts a token";
+                                if (bad.empty() && rsh_cat_done) bad = "the router scores are not in m.logits on this path";
+                                if (!bad.empty()) { err = "prefill: STRATA_DBG_EXPERT_MASK: " + bad; return false; }
+                                // the 255 non-empty subsets of 8 slots: fewer slots first, then the lower slot numbers (ties of "match")
+                                static const std::vector<int> subsets = [] {
+                                    std::vector<std::vector<int>> q;
+                                    for (int b = 1; b < 256; ++b) { std::vector<int> e; for (int j = 0; j < 8; ++j) if (b >> j & 1) e.push_back(j); q.push_back(e); }
+                                    std::sort(q.begin(), q.end(), [](const std::vector<int>& a, const std::vector<int>& b) { return a.size() != b.size() ? a.size() < b.size() : a < b; });
+                                    std::vector<int> o;
+                                    for (const auto& e : q) { int b = 0; for (int j : e) b |= 1 << j; o.push_back(b); }
+                                    return o;
+                                }();
+                                const uint8_t* mk = mask.v.data() + l * NE;
+                                std::vector<float> lg((size_t) (T * NE)), w0((size_t) T * K);
+                                std::vector<int32_t> id0((size_t) T * K);
+                                cudaMemcpy(lg.data(), m.logits, lg.size() * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost);
+                                std::vector<uint8_t> off((size_t) (T * NE), 0);
+                                int64_t touched = 0, unmatched = 0;
+                                double removed = 0.0;
+                                for (int64_t t = 0; t < T; ++t) {
+                                    const int32_t* id = id0.data() + t * K;
+                                    const float* w = w0.data() + t * K;
+                                    uint8_t* o = off.data() + t * NE;
+                                    int hit = 0, barred = 0, gone = 0;
+                                    for (int j = 0; j < 8; ++j) { if (mk[id[j]] == 1) hit |= 1 << j; if (mk[id[j]] != 0) barred |= 1 << j; }
+                                    if (hit == 0) continue;
+                                    if (!mask.match) {
+                                        gone = hit;
+                                        for (int64_t e = 0; e < NE; ++e) o[e] = mk[e] == 1;
+                                    } else {
+                                        auto sum = [&](int b) { double x = 0.0; for (int j = 0; j < 8; ++j) if (b >> j & 1) x += (double) w[j]; return x; };
+                                        const double want = sum(hit);
+                                        double best = INFINITY;
+                                        for (int b : subsets) {
+                                            if (b & barred) continue;
+                                            const double d = std::nearbyint(std::fabs(sum(b) - want) * 1e12);
+                                            if (d < best) { best = d; gone = b; }
+                                        }
+                                        if (gone == 0) { ++unmatched; continue; }   // all eight slots are targets or value 2
+                                        for (int64_t e = 0; e < NE; ++e) o[e] = mk[e] != 0;
+                                        for (int j = 0; j < 8; ++j) o[id[j]] = (gone >> j & 1) ? 1 : 0;
+                                    }
+                                    ++touched;
+                                    for (int j = 0; j < 8; ++j) if (gone >> j & 1) removed += (double) w[j];
+                                    for (int64_t e = 0; e < NE; ++e) if (o[e]) lg[(size_t) (t * NE + e)] = -INFINITY;
+                                }
+                                if (touched > 0) {
+                                    cudaMemcpy(m.logits, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice);
+                                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                                    if (cudaStreamSynchronize((cudaStream_t) m.cs) != cudaSuccess) { err = "prefill: STRATA_DBG_EXPERT_MASK: the second routing failed"; return false; }
+                                    cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost);
+                                    cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost);
+                                }
+                                int64_t wrong = 0;
+                                for (int64_t i = 0; i < T * K; ++i) wrong += off[(size_t) ((i / K) * NE + id0[(size_t) i])];
+                                std::fprintf(stderr, "expert mask: layer %d pos %d T %lld touched %lld unmatched %lld removed %.9f banned still chosen %lld\n",
+                                             (int) l, (int) pos, (long long) T, (long long) touched, (long long) unmatched, removed, (long long) wrong);
+                                if (wrong != 0) { err = "prefill: STRATA_DBG_EXPERT_MASK: a banned expert was still chosen"; return false; }
+                                if (mask.after != nullptr) {
+                                    std::vector<uint16_t> i16(id0.begin(), id0.end());
+                                    const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, 2};
+                                    std::fwrite(hd, 4, 4, mask.after);
+                                    std::fwrite(i16.data(), 2, i16.size(), mask.after);
+                                    std::fwrite(w0.data(), 4, w0.size(), mask.after);
                                 }
                             }
                             auto it = ovr.find({(int32_t) l, pos});
@@ -10239,7 +10339,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (core::nibble::layer(l).on) { why = "STRATA_EXPERT_NIBBLE (the experts are 4-bit slots)"; return 0; }
 #endif
     // run_impl's debug hooks on the routing and the rows have no layer-major form
-    if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_PREFILL_DUMP_R_ALL")) {
+    if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_DBG_EXPERT_MASK") || std::getenv("STRATA_PREFILL_DUMP_R_ALL")) {
         why = "a routing or row debug dump";
         return 0;
     }
