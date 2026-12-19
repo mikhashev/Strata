@@ -25167,6 +25167,20 @@ int main(int argc, char** argv) {
                     }();
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
+                    // STRATA_LOGPOS_R=<path>: the final multi-stream residual behind each STRATA_LOGPOS row, f32, [T][hc*n_embd], so another
+                    // implementation of the output head can be compared with this one on the same state
+                    static std::FILE* logpos_r = [] {
+                        const char* p = std::getenv("STRATA_LOGPOS_R");
+                        return p != nullptr ? std::fopen(p, "ab") : nullptr;
+                    }();
+                    if (logpos != nullptr && logpos_r != nullptr) {
+                        std::vector<float> rr((size_t) T * (size_t) (g.hc * g.n_embd));
+                        if (cudaMemcpy(rr.data(), ver.final_R_all(), rr.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                            std::fwrite(rr.data(), 4, rr.size(), logpos_r) != rr.size() || std::fflush(logpos_r) != 0) {
+                            e = "STRATA_LOGPOS_R: the states cannot be written";
+                            return false;
+                        }
+                    }
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2) {

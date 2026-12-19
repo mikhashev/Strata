@@ -6839,6 +6839,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t pos = (int32_t) posl[l & 63];
                             posl[l & 63] += T;
                             cudaStreamSynchronize((cudaStream_t) m.cs);
+                            // Host to device in m.cs, the stream of the kernels that read it: plain cudaMemcpy goes through the default
+                            // stream and may return before the data is there, so a kernel in m.cs can still read the old values.
+                            auto put = [&](void* dst, const void* src, size_t bytes) {
+                                return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) m.cs) == cudaSuccess && cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess;
+                            };
                             if (ff != nullptr) {
                                 std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
                                 cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost);
@@ -6902,9 +6907,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const uint8_t* mk = mask.v.data() + l * NE;
                                 std::vector<float> lg((size_t) (T * NE)), w0((size_t) T * K);
                                 std::vector<int32_t> id0((size_t) T * K);
-                                cudaMemcpy(lg.data(), m.logits, lg.size() * 4, cudaMemcpyDeviceToHost);
-                                cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost);
-                                cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost);
+                                if (cudaMemcpy(lg.data(), m.logits, lg.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "prefill: STRATA_DBG_EXPERT_MASK: the routing cannot be read"; return false; }
                                 std::vector<uint8_t> off((size_t) (T * NE), 0);
                                 int64_t touched = 0, unmatched = 0;
                                 double removed = 0.0;
@@ -6936,11 +6941,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     for (int64_t e = 0; e < NE; ++e) if (o[e]) lg[(size_t) (t * NE + e)] = -INFINITY;
                                 }
                                 if (touched > 0) {
-                                    cudaMemcpy(m.logits, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice);
-                                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
-                                    if (cudaStreamSynchronize((cudaStream_t) m.cs) != cudaSuccess) { err = "prefill: STRATA_DBG_EXPERT_MASK: the second routing failed"; return false; }
-                                    cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost);
-                                    cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost);
+                                    bool ok = put(m.logits, lg.data(), lg.size() * 4);
+                                    if (ok) route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                                    ok = ok && cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess &&
+                                         cudaMemcpy(id0.data(), m.ids, id0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                         cudaMemcpy(w0.data(), m.w, w0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+                                    if (!ok) { err = "prefill: STRATA_DBG_EXPERT_MASK: the second routing failed"; return false; }
                                 }
                                 int64_t wrong = 0;
                                 for (int64_t i = 0; i < T * K; ++i) wrong += off[(size_t) ((i / K) * NE + id0[(size_t) i])];
@@ -6957,8 +6963,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             auto it = ovr.find({(int32_t) l, pos});
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
-                                cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
-                                cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+                                if (!put(m.ids, it->second.ids.data(), (size_t) T * K * 4) || !put(m.w, it->second.w.data(), (size_t) T * K * 4)) { err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: the record cannot be written"; return false; }
                                 ++ovr_hits;
                                 std::fprintf(stderr, "route override: applied layer %d pos %d T %lld (applied %lld, size mismatches %lld)\n",
                                              (int) l, (int) pos, (long long) T, (long long) ovr_hits, (long long) ovr_mismatch);
