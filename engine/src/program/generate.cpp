@@ -25161,6 +25161,7 @@ int main(int argc, char** argv) {
                         const char* p = std::getenv("STRATA_LOGPOS");
                         return p != nullptr ? std::fopen(p, "ab") : nullptr;
                     }();
+                    if (logpos == nullptr && std::getenv("STRATA_LOGPOS") != nullptr) { e = "STRATA_LOGPOS: the file cannot be opened"; return false; }
                     static const int32_t logpos_extra = [] {
                         const char* p = std::getenv("STRATA_LOGPOS_EXTRA");
                         return p != nullptr ? (int32_t) std::atoi(p) : (int32_t) 248046;
@@ -25173,7 +25174,9 @@ int main(int argc, char** argv) {
                         const char* p = std::getenv("STRATA_LOGPOS_R");
                         return p != nullptr ? std::fopen(p, "ab") : nullptr;
                     }();
-                    if (logpos != nullptr && logpos_r != nullptr) {
+                    if (logpos_r == nullptr && std::getenv("STRATA_LOGPOS_R") != nullptr) { e = "STRATA_LOGPOS_R: the file cannot be opened"; return false; }
+                    if (logpos == nullptr && logpos_r != nullptr) { e = "STRATA_LOGPOS_R needs STRATA_LOGPOS"; return false; }
+                    if (logpos_r != nullptr) {
                         std::vector<float> rr((size_t) T * (size_t) (g.hc * g.n_embd));
                         if (cudaMemcpy(rr.data(), ver.final_R_all(), rr.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
                             std::fwrite(rr.data(), 4, rr.size(), logpos_r) != rr.size() || std::fflush(logpos_r) != 0) {
